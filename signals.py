@@ -1,0 +1,131 @@
+"""Detección de toque de zona + confirmación + scoring de confluencias."""
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .config import cfg
+from .indicators import atr, candle_delta, ema
+from .zones import find_fvgs, find_order_blocks
+
+
+@dataclass
+class Candidate:
+    exchange: str
+    symbol: str
+    base: str
+    side: str
+    entry: float
+    sl: float
+    tp1: float
+    tp2: float
+    zone_top: float
+    zone_btm: float
+    atr: float
+    rel_vol: float
+    ts: int
+    funding: float = 0.0
+    exchanges: list = field(default_factory=list)
+    features: set = field(default_factory=set)
+    score: float = 0.0
+
+
+def analyze(exchange, symbol, base, candles, tick, funding):
+    """Analiza velas CERRADAS. Devuelve Candidate o None."""
+    if len(candles) < max(120, cfg.pd_len + 20):
+        return None
+    a = np.array(candles, dtype=float)
+    ts, o, h, l, c, v = a[:, 0], a[:, 1], a[:, 2], a[:, 3], a[:, 4], a[:, 5]
+    n = len(c)
+    atr_arr = atr(h, l, c, 14)
+    at = atr_arr[-1]
+    if np.isnan(at) or at <= 0 or v[-21:-1].mean() <= 0:
+        return None
+
+    bulls, bears = find_order_blocks(ts, o, h, l, c, v, atr_arr, cfg.ob_len, cfg.ob_pos, tick, cfg.ob_keep)
+    fb, fs = find_fvgs(o[:-1], h[:-1], l[:-1], c[:-1], atr_arr[:-1], cfg.fvg_min_atr)
+
+    hi, lo = h[-cfg.pd_len:].max(), l[-cfg.pd_len:].min()
+    eq = (hi + lo) / 2
+    rel_vol = v[-1] / v[-21:-1].mean()
+    delta = candle_delta(o, h, l, c, v)
+    cvd_s = ema(np.cumsum(delta), 5)
+    slope = cvd_s[-1] - cvd_s[-4]
+    ef, es = ema(c, 21), ema(c, 55)
+    rng = h[-1] - l[-1]
+
+    best = None
+    for side, zones in (("long", bulls), ("short", bears)):
+        for z in zones:
+            if z.created_idx >= n - 1:
+                continue
+            is_long = side == "long"
+            touched = (l[-1] <= z.top and c[-1] > z.btm) if is_long else (h[-1] >= z.btm and c[-1] < z.top)
+            if not touched or rng <= 0:
+                continue
+            # --- confirmación de absorción/rechazo en la vela de toque ---
+            if is_long:
+                wick = (min(o[-1], c[-1]) - l[-1]) / rng
+                reject = wick >= 0.30 or (c[-1] > o[-1] and c[-1] >= (h[-1] + l[-1]) / 2)
+            else:
+                wick = (h[-1] - max(o[-1], c[-1])) / rng
+                reject = wick >= 0.30 or (c[-1] < o[-1] and c[-1] <= (h[-1] + l[-1]) / 2)
+            if not reject:
+                continue
+
+            f = set()
+            prev = slice(z.created_idx + 1, n - 1)
+            touches = int(np.sum(l[prev] <= z.top)) if is_long else int(np.sum(h[prev] >= z.btm))
+            if touches == 0:
+                f.add("fresh")
+            if rel_vol >= cfg.vol_mult:
+                f.add("vol")
+            if (delta[-1] > 0 and slope > 0) if is_long else (delta[-1] < 0 and slope < 0):
+                f.add("delta")
+            if (c[-1] < eq) if is_long else (c[-1] > eq):
+                f.add("zone_pd")
+            for g in (fb if is_long else fs):
+                if z.btm < g[0] and z.top > g[1]:
+                    f.add("fvg")
+                    break
+            if (ef[-1] > es[-1]) if is_long else (ef[-1] < es[-1]):
+                f.add("trend_ltf")
+            w = slice(-8, None)
+            if is_long and l[-1] == l[w].min() and cvd_s[-1] > cvd_s[w].min() and slope > 0:
+                f.add("div")
+            if (not is_long) and h[-1] == h[w].max() and cvd_s[-1] < cvd_s[w].max() and slope < 0:
+                f.add("div")
+            # --- crowding por funding (contrarian) ---
+            if funding is not None:
+                if (is_long and funding <= -cfg.funding_extreme) or ((not is_long) and funding >= cfg.funding_extreme):
+                    f.add("funding")
+
+            entry = c[-1]
+            if is_long:
+                sl = min(z.btm, l[-1]) - cfg.sl_buf * at
+                risk = entry - sl
+                tp1, tp2 = entry + cfg.rr1 * risk, entry + cfg.rr2 * risk
+            else:
+                sl = max(z.top, h[-1]) + cfg.sl_buf * at
+                risk = sl - entry
+                tp1, tp2 = entry - cfg.rr1 * risk, entry - cfg.rr2 * risk
+            if risk <= 0 or risk / entry * 100 > cfg.max_risk or risk < 0.3 * at:
+                continue
+
+            cand = Candidate(exchange, symbol, base, side, entry, sl, tp1, tp2, z.top, z.btm, at,
+                             float(rel_vol), int(ts[-1]), funding or 0.0, [exchange], f)
+            if best is None or len(f) > len(best.features):
+                best = cand
+    return best
+
+
+def htf_trend(candles):
+    """+1 alcista / -1 bajista según EMA21/55 y precio en HTF."""
+    if len(candles) < 60:
+        return 0
+    c = np.array([x[4] for x in candles], dtype=float)
+    ef, es = ema(c, 21)[-1], ema(c, 55)[-1]
+    if ef > es and c[-1] > es:
+        return 1
+    if ef < es and c[-1] < es:
+        return -1
+    return 0
