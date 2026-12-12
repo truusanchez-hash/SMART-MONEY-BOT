@@ -38,7 +38,7 @@ git push -u origin main
 ```bash
 pip install -r requirements.txt
 cp .env.example .env   # y exporta las variables
-python -m bot.main
+python main.py
 ```
 
 ## Notas importantes

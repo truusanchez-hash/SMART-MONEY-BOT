@@ -3,7 +3,7 @@ import json
 import os
 import time
 
-from .config import cfg
+from settings import cfg
 
 BASE_SCORE = 2.0  # toque de zona + rechazo confirmado
 DEFAULT_W = {"fresh": 1.0, "vol": 1.0, "delta": 1.0, "zone_pd": 1.0, "fvg": 1.0, "trend_ltf": 0.5,

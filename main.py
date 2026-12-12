@@ -3,10 +3,10 @@ import time
 
 import ccxt.async_support as ccxt
 
-from .config import cfg
-from .signals import analyze, htf_trend, Candidate
-from .telegram import Telegram
-from .tracker import Tracker, LABELS
+from settings import cfg
+from signals import analyze, htf_trend, Candidate
+from tg import Telegram
+from tracker import Tracker, LABELS
 
 NAMES = {"bingx": "BingX", "mexc": "MEXC"}
 tg = Telegram()

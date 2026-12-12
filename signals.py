@@ -3,9 +3,9 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .config import cfg
-from .indicators import atr, candle_delta, ema
-from .zones import find_fvgs, find_order_blocks
+from settings import cfg
+from indicators import atr, candle_delta, ema
+from zones import find_fvgs, find_order_blocks
 
 
 @dataclass
