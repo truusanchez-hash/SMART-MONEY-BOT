@@ -10,6 +10,19 @@ Escanea perpetuos USDT de BingX y MEXC, detecta toque de Order Block (rotura de 
 5. **Aprendizaje bayesiano**: cada confluencia tiene un posterior Beta (wins/losses a TP1 vs SL). Peso = base × (1 + 4·lift·shrink), acotado 0.3x–1.6x. El score mínimo sube/baja con el win rate reciente.
 6. **Riesgo**: <30 señales resueltas → riesgo fijo (0.5%); después half-Kelly con techo 1%. Límites de heat total, por grupo correlacionado, sin posiciones contrarias en el mismo grupo y apalancamiento máximo.
 
+## Filtros de calidad (solo se envía lo que pasa TODO)
+- **Vela de rechazo estricta**: cierre en el 60% favorable del rango + mecha ≥25% o vela a favor.
+- **Zona**: ≤2 toques previos, ≤150 velas de antigüedad, altura ≤3 ATR.
+- **SL**: ≥0.4% y ≥0.6 ATR (stops cortos los matan comisiones/slippage); ≤2.5%.
+- **Volumen relativo** ≥1.0x y **premium/descuento** obligatorio (long en descuento, short en premium).
+- **4H**: se bloquea toda señal contra tendencia 4H; con 4H neutral se exige +1 de score.
+- **BTC**: no long en alts con BTC en tendencia bajista, ni short con BTC alcista.
+- **Confluencias**: ≥5 y ≥1 "core" (liquidity grab, FVG, absorción, divergencia CVD, flujo real) + score ≥8.5.
+- **Tope**: 3 señales por ciclo (las de mayor score) y 8 por día.
+- **Sin ventaja estadística** (Kelly ≤ 0 con ≥30 resueltas): no se envía; se sigue en silencio para seguir aprendiendo.
+- El umbral dinámico solo sube (nunca baja de `MIN_SCORE`); tras un SL, cooldown doble en ese par/lado.
+- Cada ciclo imprime `Descartes: ...` en logs para ver qué filtro corta más y afinarlo.
+
 ## Comandos Telegram
 `/stats` · `/regime` · `/export` · `/start` (solo responde al `TELEGRAM_CHAT_ID`).
 

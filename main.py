@@ -1,5 +1,6 @@
 import asyncio
 import time
+from collections import Counter
 
 import ccxt.async_support as ccxt
 import numpy as np
@@ -9,7 +10,8 @@ from orderflow import fetch_trade_delta
 from regime import detect_regime
 from risk_manager import RiskManager, group_of
 from settings import cfg
-from signals import Candidate, add_flow, analyze, htf_trend
+from regime import Regime
+from signals import Candidate, add_flow, analyze, htf_trend, quality_gate
 from tg import Telegram
 from tracker import LABELS, Tracker
 
@@ -20,6 +22,7 @@ tracker = Tracker()
 risk_mgr = RiskManager()
 htf_cache = {}      # (ex,symbol) -> (ts, trend)
 regime_state = {}   # (ex,symbol) -> Regime
+rej = Counter()     # motivos de descarte del ciclo
 
 
 async def retry(fn, *a, **k):
@@ -114,8 +117,14 @@ async def scan_symbol(name, ex, sym, funding, tf_ms, htf_ms, sem):
                 h = closed_only(await retry(ex.fetch_ohlcv, sym, cfg.htf, limit=120), htf_ms, now)
                 tr = htf_trend(h)
                 htf_cache[key] = (time.time(), tr)
-            if (tr == 1 and cand.side == "long") or (tr == -1 and cand.side == "short"):
-                cand.features.add("trend_htf")
+            cand.htf = tr
+            if (tr == -1 and cand.side == "long") or (tr == 1 and cand.side == "short"):
+                if cfg.htf_block_counter:
+                    rej["contra_htf"] += 1
+                    return None
+            else:
+                if tr != 0:
+                    cand.features.add("trend_htf")
             return cand
         except Exception as e:
             print(f"[{name}] {sym}: {type(e).__name__}: {str(e)[:80]}")
@@ -125,7 +134,7 @@ async def scan_symbol(name, ex, sym, funding, tf_ms, htf_ms, sem):
 def build_msg(c: Candidate, frac, risk_usd, notional):
     long = c.side == "long"
     head = "🟢 <b>LONG</b>" if long else "🔴 <b>SHORT</b>"
-    grade = "A+" if c.score >= 10 else "A" if c.score >= 8.5 else "B"
+    grade = "A+" if c.score >= 11 else "A" if c.score >= 9.5 else "B"
     exs = " + ".join(NAMES.get(e, e) for e in c.exchanges)
     risk = abs(c.entry - c.sl) / c.entry * 100
     zone_lbl = "Zona de COMPRA" if long else "Zona de VENTA"
@@ -153,6 +162,7 @@ def build_msg(c: Candidate, frac, risk_usd, notional):
 
 async def cycle(clients, sem):
     t0 = time.time()
+    rej.clear()
     tf_ms = list(clients.values())[0].parse_timeframe(cfg.timeframe) * 1000
     htf_ms = list(clients.values())[0].parse_timeframe(cfg.htf) * 1000
     await tracker.resolve(clients, tf_ms)
@@ -174,7 +184,7 @@ async def cycle(clients, sem):
         groups.setdefault((c.base, c.side), []).append(c)
     final = []
     for g in groups.values():
-        best = max(g, key=lambda x: len(x.features))
+        best = max(g, key=lambda x: tracker.score(x.features))
         if len(g) > 1:
             best.features.add("xex")
             best.exchanges = sorted({x.exchange for x in g})
@@ -184,24 +194,51 @@ async def cycle(clients, sem):
     min_s = tracker.dynamic_min_score()
     p, n = tracker.p_overall(), tracker.n_resolved()
     frac = risk_mgr.risk_fraction(p, cfg.rr1, n)
+    btc = btc_regime() if cfg.btc_filter else None
     sent = 0
     for c in sorted(final, key=lambda x: -x.score):
-        if c.score < min_s + c.thr_adj:
+        if sent >= cfg.max_signals_cycle or tracker.sent_today() >= cfg.max_signals_day:
+            rej["tope_envios"] += 1
+            continue
+        need = min_s + c.thr_adj + (cfg.htf_neutral_penalty if c.htf == 0 else 0.0)
+        if c.score < need:
+            rej["score"] += 1
+            continue
+        ok, why = quality_gate(c, btc)
+        if not ok:
+            rej[why] += 1
             continue
         key = f"{c.base}:{c.side}"
         if tracker.already_sent(key):
+            rej["cooldown"] += 1
             continue
         risk_usd, notional = risk_mgr.size(c.entry, c.sl, frac)
         ok, why = risk_mgr.check(c.base, c.side, risk_usd, tracker.d["open"])
         if not ok:
+            rej["riesgo"] += 1
             print(f"Riesgo bloquea {c.base} {c.side}: {why}")
+            continue
+        if risk_usd <= 0 and not cfg.send_no_edge:      # sin ventaja: se sigue en silencio para seguir aprendiendo
+            tracker.mark_sent(key)
+            tracker.add_signal(c, cfg.timeframe, 0.0, 0.0, group_of(c.base))
+            rej["sin_ventaja(seguimiento)"] += 1
             continue
         await tg.send(build_msg(c, frac, risk_usd, notional))
         tracker.mark_sent(key)
+        tracker.log_send()
         tracker.add_signal(c, cfg.timeframe, risk_usd, notional, group_of(c.base))
         sent += 1
     tracker.save()
     print(f"Ciclo {time.time() - t0:.0f}s · candidatos {len(final)} · enviadas {sent} · min_score {min_s}")
+    if rej:
+        print("Descartes: " + " · ".join(f"{k}={v}" for k, v in rej.most_common()))
+
+
+def btc_regime():
+    for (_, s), r in regime_state.items():
+        if s.startswith("BTC/USDT"):
+            return r
+    return None
 
 
 def regime_report():
@@ -232,7 +269,7 @@ async def main():
 
     asyncio.create_task(tg.poll_commands(on_cmd))
     await tg.send(f"🤖 <b>VOB Bot v2 iniciado</b>\nExchanges: {', '.join(NAMES.get(e, e) for e in clients)} · TF {cfg.timeframe}\n"
-                  f"Score mín base: {cfg.min_score} · Capital ref: ${cfg.capital:,.0f} · "
+                  f"Score mín: {cfg.min_score} · mín. confluencias: {cfg.min_features} · máx/día: {cfg.max_signals_day} · Capital ref: ${cfg.capital:,.0f} · "
                   f"Auto-aprendizaje: {'ON' if cfg.adaptive else 'OFF'}\n"
                   f"Muestra resuelta: {tracker.n_resolved()} señales")
     last_stats = time.time()

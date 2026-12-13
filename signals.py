@@ -10,6 +10,8 @@ from regime import Regime, regime_params
 from settings import cfg
 from zones import find_fvgs, find_order_blocks
 
+CORE = {"liq_grab", "fvg", "absorption", "div", "flow_real"}
+
 
 @dataclass
 class Candidate:
@@ -32,6 +34,7 @@ class Candidate:
     score: float = 0.0
     regime: str = "ranging"
     thr_adj: float = 0.0
+    htf: int = 0          # +1 / -1 / 0 tendencia 4H
 
 
 def analyze(exchange, symbol, base, candles, tick, funding, regime=Regime.RANGING):
@@ -46,13 +49,15 @@ def analyze(exchange, symbol, base, candles, tick, funding, regime=Regime.RANGIN
     if np.isnan(at) or at <= 0 or v[-21:-1].mean() <= 0:
         return None
     params = regime_params(regime)
+    rel_vol = v[-1] / v[-21:-1].mean()
+    if rel_vol < cfg.min_rel_vol:
+        return None
 
     bulls, bears = find_order_blocks(ts, o, h, l, c, v, atr_arr, cfg.ob_len, cfg.ob_pos, tick, cfg.ob_keep)
     fb, fs = find_fvgs(o[:-1], h[:-1], l[:-1], c[:-1], atr_arr[:-1], cfg.fvg_min_atr)
 
     hi, lo = h[-cfg.pd_len:].max(), l[-cfg.pd_len:].min()
     eq = (hi + lo) / 2
-    rel_vol = v[-1] / v[-21:-1].mean()
     delta = candle_delta(o, h, l, c, v)
     cvd_s = ema(np.cumsum(delta), 5)
     slope = cvd_s[-1] - cvd_s[-4]
@@ -73,12 +78,19 @@ def analyze(exchange, symbol, base, candles, tick, funding, regime=Regime.RANGIN
             touched = (l[-1] <= z.top and c[-1] > z.btm) if is_long else (h[-1] >= z.btm and c[-1] < z.top)
             if not touched or rng <= 0:
                 continue
+            if (z.top - z.btm) > cfg.max_zone_atr * at or (n - 1 - z.created_idx) > cfg.max_zone_age:
+                continue
+            prev = slice(z.created_idx + 1, n - 1)
+            touches = int(np.sum(l[prev] <= z.top)) if is_long else int(np.sum(h[prev] >= z.btm))
+            if touches > cfg.max_touches:
+                continue
+            cpos = (c[-1] - l[-1]) / rng                      # 0 = cierre en el mínimo, 1 = en el máximo
             if is_long:
                 wick = (min(o[-1], c[-1]) - l[-1]) / rng
-                reject = wick >= 0.30 or (c[-1] > o[-1] and c[-1] >= (h[-1] + l[-1]) / 2)
+                reject = cpos >= cfg.min_close_pos and (wick >= 0.25 or c[-1] > o[-1])
             else:
                 wick = (h[-1] - max(o[-1], c[-1])) / rng
-                reject = wick >= 0.30 or (c[-1] < o[-1] and c[-1] <= (h[-1] + l[-1]) / 2)
+                reject = (1 - cpos) >= cfg.min_close_pos and (wick >= 0.25 or c[-1] < o[-1])
             if not reject:
                 continue
 
@@ -92,12 +104,11 @@ def analyze(exchange, symbol, base, candles, tick, funding, regime=Regime.RANGIN
                 sl = max(z.top, h[-1]) + buf
                 risk = sl - entry
                 tp1, tp2 = entry - cfg.rr1 * risk, entry - cfg.rr2 * risk
-            if risk <= 0 or risk / entry * 100 > cfg.max_risk or risk < 0.3 * at:
+            rp = risk / entry * 100
+            if risk <= 0 or rp > cfg.max_risk or rp < cfg.min_risk_pct or risk < cfg.min_risk_atr * at:
                 continue
 
             f = set()
-            prev = slice(z.created_idx + 1, n - 1)
-            touches = int(np.sum(l[prev] <= z.top)) if is_long else int(np.sum(h[prev] >= z.btm))
             if touches == 0:
                 f.add("fresh")
             if rel_vol >= cfg.vol_mult:
@@ -106,6 +117,8 @@ def analyze(exchange, symbol, base, candles, tick, funding, regime=Regime.RANGIN
                 f.add("delta")
             if (c[-1] < eq) if is_long else (c[-1] > eq):
                 f.add("zone_pd")
+            if cfg.require_pd and "zone_pd" not in f:
+                continue
             for g in (fb if is_long else fs):
                 if z.btm < g[0] and z.top > g[1]:
                     f.add("fvg")
@@ -159,3 +172,16 @@ def htf_trend(candles):
     if ef < es and c[-1] < es:
         return -1
     return 0
+
+
+def quality_gate(c, btc=None):
+    """Puertas duras de calidad, independientes del score. Devuelve (ok, motivo)."""
+    f = c.features
+    if len(f) < cfg.min_features:
+        return False, "pocas_confluencias"
+    if len(f & CORE) < cfg.min_core:
+        return False, "sin_confluencia_core"
+    if cfg.btc_filter and c.base != "BTC" and btc is not None:
+        if (c.side == "long" and btc == Regime.TRENDING_DOWN) or (c.side == "short" and btc == Regime.TRENDING_UP):
+            return False, "contra_btc"
+    return True, "ok"

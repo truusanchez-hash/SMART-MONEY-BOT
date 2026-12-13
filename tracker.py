@@ -22,7 +22,7 @@ class Tracker:
     def __init__(self):
         os.makedirs(cfg.data_dir, exist_ok=True)
         self.path = os.path.join(cfg.data_dir, "memory.json")
-        self.d = {"open": [], "closed": [], "sent": {}, "overall": [0, 0], "feat": {}, "regime": {}}
+        self.d = {"open": [], "closed": [], "sent": {}, "sent_log": [], "overall": [0, 0], "feat": {}, "regime": {}}
         if os.path.exists(self.path):
             try:
                 with open(self.path) as f:
@@ -45,6 +45,14 @@ class Tracker:
         now = time.time()
         self.d["sent"][key] = now
         self.d["sent"] = {k: t for k, t in self.d["sent"].items() if now - t < 86400}
+
+    def sent_today(self):
+        now = time.time()
+        self.d["sent_log"] = [x for x in self.d.get("sent_log", []) if now - x < 86400]
+        return len(self.d["sent_log"])
+
+    def log_send(self):
+        self.d.setdefault("sent_log", []).append(time.time())
 
     # ---------- aprendizaje bayesiano ----------
     def n_resolved(self):
@@ -83,13 +91,16 @@ class Tracker:
         return (sum(x["res"] == "tp1" for x in h) / len(h), len(h)) if h else (None, 0)
 
     def dynamic_min_score(self):
+        """Solo SUBE el umbral (nunca baja de MIN_SCORE): calidad > cantidad."""
         m = cfg.min_score
         if cfg.adaptive:
             wr, k = self.recent_wr(30)
-            if k >= 15 and wr < 0.30:
-                m += 1.0
-            elif k >= 15 and wr > 0.55:
-                m -= 0.5
+            if k >= 15:
+                be = 1 / (1 + cfg.rr1)                       # WR de equilibrio
+                if wr < be:
+                    m += 1.5
+                elif wr < be + 0.08:
+                    m += 0.5
         return m
 
     def _learn(self, s):
@@ -149,6 +160,8 @@ class Tracker:
                 self.d["closed"].append(s)
                 if res in ("tp1", "sl"):
                     self._learn(s)
+                if res == "sl":      # tras un SL, cooldown doble en ese par/lado
+                    self.d["sent"][f"{s['base']}:{s['side']}"] = time.time() + cfg.cooldown_min * 60
             else:
                 still.append(s)
         self.d["open"] = still
