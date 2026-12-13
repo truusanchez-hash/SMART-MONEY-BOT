@@ -22,7 +22,7 @@ class Config:
     htf = os.getenv("HTF", "4h")
     top_n = _i("TOP_N", 150)
     min_vol = _f("MIN_VOL_USDT", 3_000_000)
-    concurrency = _i("CONCURRENCY", 8)
+    concurrency = _i("CONCURRENCY", 4)
     candles = _i("CANDLES", 300)
 
     ob_len = _i("OB_LOOKBACK", 7)

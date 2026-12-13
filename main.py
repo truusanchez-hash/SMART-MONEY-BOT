@@ -14,6 +14,17 @@ tracker = Tracker()
 htf_cache = {}  # (ex,symbol) -> (ts, trend)
 
 
+async def retry(fn, *a, **k):
+    """Reintenta con espera creciente ante límites de velocidad / errores temporales."""
+    for i in range(4):
+        try:
+            return await fn(*a, **k)
+        except (ccxt.OperationFailed, ccxt.NetworkError):
+            if i == 3:
+                raise
+            await asyncio.sleep(1.5 * (i + 1))
+
+
 def fp(p):
     return f"{p:.6g}"
 
@@ -70,7 +81,7 @@ async def get_funding(ex):
 async def scan_symbol(name, ex, sym, funding, tf_ms, sem):
     async with sem:
         try:
-            raw = await ex.fetch_ohlcv(sym, cfg.timeframe, limit=cfg.candles)
+            raw = await retry(ex.fetch_ohlcv, sym, cfg.timeframe, limit=cfg.candles)
             now = time.time() * 1000
             if raw and raw[-1][0] + tf_ms > now:
                 raw = raw[:-1]                        # descartar vela en formación
@@ -86,7 +97,7 @@ async def scan_symbol(name, ex, sym, funding, tf_ms, sem):
             if cached and time.time() - cached[0] < 900:
                 tr = cached[1]
             else:
-                tr = htf_trend(await ex.fetch_ohlcv(sym, cfg.htf, limit=120))
+                tr = htf_trend(await retry(ex.fetch_ohlcv, sym, cfg.htf, limit=120))
                 htf_cache[key] = (time.time(), tr)
             if (tr == 1 and cand.side == "long") or (tr == -1 and cand.side == "short"):
                 cand.features.add("trend_htf")
@@ -173,8 +184,10 @@ async def main():
     async def on_cmd(cmd, chat):
         if cmd in ("/stats", "/status"):
             await tg.send(tracker.summary(), chat)
+        elif cmd == "/export" and chat == str(cfg.tg_chat):
+            await tg.send_file(tracker.path, chat)
         elif cmd == "/start":
-            await tg.send("🤖 Bot activo. Comandos: /stats", chat)
+            await tg.send("🤖 Bot activo. Comandos: /stats, /export", chat)
 
     asyncio.create_task(tg.poll_commands(on_cmd))
     await tg.send(f"🤖 <b>Bot iniciado</b>\nExchanges: {', '.join(NAMES.get(e, e) for e in clients)} · TF {cfg.timeframe}\n"

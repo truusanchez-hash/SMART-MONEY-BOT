@@ -1,4 +1,5 @@
 import asyncio
+import os
 
 import aiohttp
 
@@ -30,6 +31,25 @@ class Telegram:
                     print("Telegram error", r.status, await r.text())
         except Exception as e:
             print("Telegram excepción:", e)
+
+    async def send_file(self, path, chat=None):
+        """Envía un archivo como documento (usado por /export)."""
+        chat = chat or cfg.tg_chat
+        if not os.path.exists(path):
+            await self.send("📂 Aún no existe memory.json (todavía no hay señales guardadas).", chat)
+            return
+        try:
+            with open(path, "rb") as f:
+                blob = f.read()
+            data = aiohttp.FormData()
+            data.add_field("chat_id", str(chat))
+            data.add_field("document", blob, filename=os.path.basename(path))
+            s = await self._s()
+            async with s.post(f"{self.base}/sendDocument", data=data) as r:
+                if r.status != 200:
+                    print("Telegram error", r.status, await r.text())
+        except Exception as e:
+            print("Telegram send_file excepción:", e)
 
     async def poll_commands(self, handler):
         """Escucha /stats /status /start."""
