@@ -1,10 +1,13 @@
-"""Detección de toque de zona + confirmación + scoring de confluencias."""
+"""Toque de zona (OB) + rechazo + confluencias (régimen, liquidez, order flow)."""
 from dataclasses import dataclass, field
 
 import numpy as np
 
-from settings import cfg
 from indicators import atr, candle_delta, ema
+from liquidity import detect_liquidity_grab, detect_liquidity_pools, liquidity_target
+from orderflow import absorption
+from regime import Regime, regime_params
+from settings import cfg
 from zones import find_fvgs, find_order_blocks
 
 
@@ -27,9 +30,11 @@ class Candidate:
     exchanges: list = field(default_factory=list)
     features: set = field(default_factory=set)
     score: float = 0.0
+    regime: str = "ranging"
+    thr_adj: float = 0.0
 
 
-def analyze(exchange, symbol, base, candles, tick, funding):
+def analyze(exchange, symbol, base, candles, tick, funding, regime=Regime.RANGING):
     """Analiza velas CERRADAS. Devuelve Candidate o None."""
     if len(candles) < max(120, cfg.pd_len + 20):
         return None
@@ -40,6 +45,7 @@ def analyze(exchange, symbol, base, candles, tick, funding):
     at = atr_arr[-1]
     if np.isnan(at) or at <= 0 or v[-21:-1].mean() <= 0:
         return None
+    params = regime_params(regime)
 
     bulls, bears = find_order_blocks(ts, o, h, l, c, v, atr_arr, cfg.ob_len, cfg.ob_pos, tick, cfg.ob_keep)
     fb, fs = find_fvgs(o[:-1], h[:-1], l[:-1], c[:-1], atr_arr[:-1], cfg.fvg_min_atr)
@@ -52,17 +58,21 @@ def analyze(exchange, symbol, base, candles, tick, funding):
     slope = cvd_s[-1] - cvd_s[-4]
     ef, es = ema(c, 21), ema(c, 55)
     rng = h[-1] - l[-1]
+    liq = None
+    absorb = absorption(o, h, l, c, v, at)
 
     best = None
     for side, zones in (("long", bulls), ("short", bears)):
+        is_long = side == "long"
+        if not params["allow_counter"] and ((regime == Regime.TRENDING_UP and not is_long) or
+                                            (regime == Regime.TRENDING_DOWN and is_long)):
+            continue
         for z in zones:
             if z.created_idx >= n - 1:
                 continue
-            is_long = side == "long"
             touched = (l[-1] <= z.top and c[-1] > z.btm) if is_long else (h[-1] >= z.btm and c[-1] < z.top)
             if not touched or rng <= 0:
                 continue
-            # --- confirmación de absorción/rechazo en la vela de toque ---
             if is_long:
                 wick = (min(o[-1], c[-1]) - l[-1]) / rng
                 reject = wick >= 0.30 or (c[-1] > o[-1] and c[-1] >= (h[-1] + l[-1]) / 2)
@@ -70,6 +80,19 @@ def analyze(exchange, symbol, base, candles, tick, funding):
                 wick = (h[-1] - max(o[-1], c[-1])) / rng
                 reject = wick >= 0.30 or (c[-1] < o[-1] and c[-1] <= (h[-1] + l[-1]) / 2)
             if not reject:
+                continue
+
+            entry = c[-1]
+            buf = cfg.sl_buf * at * params["sl_mult"]
+            if is_long:
+                sl = min(z.btm, l[-1]) - buf
+                risk = entry - sl
+                tp1, tp2 = entry + cfg.rr1 * risk, entry + cfg.rr2 * risk
+            else:
+                sl = max(z.top, h[-1]) + buf
+                risk = sl - entry
+                tp1, tp2 = entry - cfg.rr1 * risk, entry - cfg.rr2 * risk
+            if risk <= 0 or risk / entry * 100 > cfg.max_risk or risk < 0.3 * at:
                 continue
 
             f = set()
@@ -94,33 +117,40 @@ def analyze(exchange, symbol, base, candles, tick, funding):
                 f.add("div")
             if (not is_long) and h[-1] == h[w].max() and cvd_s[-1] < cvd_s[w].max() and slope < 0:
                 f.add("div")
-            # --- crowding por funding (contrarian) ---
             if funding is not None:
                 if (is_long and funding <= -cfg.funding_extreme) or ((not is_long) and funding >= cfg.funding_extreme):
                     f.add("funding")
+            if absorb == side:
+                f.add("absorption")
+            if liq is None:
+                liq = detect_liquidity_pools(a[:-1])
+            if detect_liquidity_grab(a, liq, side):
+                f.add("liq_grab")
+            if liquidity_target(side, liq, entry, risk):
+                f.add("liq_target")
 
-            entry = c[-1]
-            if is_long:
-                sl = min(z.btm, l[-1]) - cfg.sl_buf * at
-                risk = entry - sl
-                tp1, tp2 = entry + cfg.rr1 * risk, entry + cfg.rr2 * risk
-            else:
-                sl = max(z.top, h[-1]) + cfg.sl_buf * at
-                risk = sl - entry
-                tp1, tp2 = entry - cfg.rr1 * risk, entry - cfg.rr2 * risk
-            if risk <= 0 or risk / entry * 100 > cfg.max_risk or risk < 0.3 * at:
-                continue
-
-            cand = Candidate(exchange, symbol, base, side, entry, sl, tp1, tp2, z.top, z.btm, at,
-                             float(rel_vol), int(ts[-1]), funding or 0.0, [exchange], f)
+            cand = Candidate(exchange=exchange, symbol=symbol, base=base, side=side, entry=float(entry),
+                             sl=float(sl), tp1=float(tp1), tp2=float(tp2), zone_top=float(z.top),
+                             zone_btm=float(z.btm), atr=float(at), rel_vol=float(rel_vol), ts=int(ts[-1]),
+                             funding=funding or 0.0, exchanges=[exchange], features=f,
+                             regime=regime.value, thr_adj=params["thr_adj"])
             if best is None or len(f) > len(best.features):
                 best = cand
     return best
 
 
+def add_flow(cand, flow):
+    """Confirma con delta REAL de trades (solo si cubre la vela de señal)."""
+    if not flow:
+        return
+    if (cand.side == "long" and flow["delta"] > 0 and flow["ratio"] >= 0.55) or \
+       (cand.side == "short" and flow["delta"] < 0 and flow["ratio"] <= 0.45):
+        cand.features.add("flow_real")
+
+
 def htf_trend(candles):
-    """+1 alcista / -1 bajista según EMA21/55 y precio en HTF."""
-    if len(candles) < 60:
+    """+1 alcista / -1 bajista según EMA21/55 en HTF (pasar solo velas cerradas)."""
+    if not candles or len(candles) < 60:
         return 0
     c = np.array([x[4] for x in candles], dtype=float)
     ef, es = ema(c, 21)[-1], ema(c, 55)[-1]

@@ -2,20 +2,27 @@ import asyncio
 import time
 
 import ccxt.async_support as ccxt
+import numpy as np
+from ccxt.base.decimal_to_precision import TICK_SIZE
 
+from orderflow import fetch_trade_delta
+from regime import detect_regime
+from risk_manager import RiskManager, group_of
 from settings import cfg
-from signals import analyze, htf_trend, Candidate
+from signals import Candidate, add_flow, analyze, htf_trend
 from tg import Telegram
-from tracker import Tracker, LABELS
+from tracker import LABELS, Tracker
 
 NAMES = {"bingx": "BingX", "mexc": "MEXC"}
+EMOJI = {"trending_up": "📈", "trending_down": "📉", "ranging": "↔️", "high_volatility": "⚡"}
 tg = Telegram()
 tracker = Tracker()
-htf_cache = {}  # (ex,symbol) -> (ts, trend)
+risk_mgr = RiskManager()
+htf_cache = {}      # (ex,symbol) -> (ts, trend)
+regime_state = {}   # (ex,symbol) -> Regime
 
 
 async def retry(fn, *a, **k):
-    """Reintenta con espera creciente ante límites de velocidad / errores temporales."""
     for i in range(4):
         try:
             return await fn(*a, **k)
@@ -29,13 +36,15 @@ def fp(p):
     return f"{p:.6g}"
 
 
-def tick_size(m, ref):
+def tick_size(ex, m, ref):
     p = (m.get("precision") or {}).get("price")
     try:
         if p is None:
             return ref * 1e-6
         p = float(p)
-        return p if 0 < p < 1 else (10 ** -int(p) if p >= 1 else ref * 1e-6)
+        if ex.precisionMode == TICK_SIZE:
+            return p if p > 0 else ref * 1e-6
+        return 10 ** -int(p)                      # DECIMAL_PLACES / SIGNIFICANT_DIGITS
     except Exception:
         return ref * 1e-6
 
@@ -43,29 +52,27 @@ def tick_size(m, ref):
 async def make_clients():
     clients = {}
     for name in cfg.exchanges:
-        ex = getattr(ccxt, name)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
-        await ex.load_markets()
-        clients[name] = ex
-        print(f"{name}: {len(ex.markets)} mercados cargados")
+        try:
+            ex = getattr(ccxt, name)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
+            await retry(ex.load_markets)
+            clients[name] = ex
+            print(f"{name}: {len(ex.markets)} mercados cargados")
+        except Exception as e:
+            print(f"[{name}] no disponible, se omite: {e}")
+    if not clients:
+        raise RuntimeError("Ningún exchange disponible")
     return clients
 
 
 async def universe(ex):
-    """Pares USDT perpetuos activos, filtrados por volumen y ordenados."""
     syms = [s for s, m in ex.markets.items()
             if m.get("swap") and m.get("linear") and m.get("quote") == "USDT" and m.get("active") is not False]
     try:
-        tk = await ex.fetch_tickers(syms)
+        tk = await retry(ex.fetch_tickers, syms)
     except Exception:
-        tk = await ex.fetch_tickers()
-    rows = []
-    for s in syms:
-        t = tk.get(s)
-        if not t:
-            continue
-        qv = t.get("quoteVolume") or 0
-        if qv >= cfg.min_vol:
-            rows.append((qv, s))
+        tk = await retry(ex.fetch_tickers)
+    rows = [((tk[s].get("quoteVolume") or 0), s) for s in syms if tk.get(s)]
+    rows = [r for r in rows if r[0] >= cfg.min_vol]
     rows.sort(reverse=True)
     return [s for _, s in rows[:cfg.top_n]]
 
@@ -78,26 +85,34 @@ async def get_funding(ex):
         return {}
 
 
-async def scan_symbol(name, ex, sym, funding, tf_ms, sem):
+def closed_only(raw, tf_ms, now):
+    return raw[:-1] if raw and raw[-1][0] + tf_ms > now else raw
+
+
+async def scan_symbol(name, ex, sym, funding, tf_ms, htf_ms, sem):
     async with sem:
         try:
-            raw = await retry(ex.fetch_ohlcv, sym, cfg.timeframe, limit=cfg.candles)
             now = time.time() * 1000
-            if raw and raw[-1][0] + tf_ms > now:
-                raw = raw[:-1]                        # descartar vela en formación
-            if not raw:
+            raw = closed_only(await retry(ex.fetch_ohlcv, sym, cfg.timeframe, limit=cfg.candles), tf_ms, now)
+            if len(raw) < 120:
                 return None
+            regime = detect_regime(np.array(raw, dtype=float))
+            regime_state[(name, sym)] = regime
             m = ex.markets[sym]
-            cand = analyze(name, sym, m["base"], raw, tick_size(m, raw[-1][4]), funding.get(sym))
+            cand = analyze(name, sym, m["base"], raw, tick_size(ex, m, raw[-1][4]), funding.get(sym), regime)
             if not cand:
                 return None
-            # tendencia 4H solo para los que tocaron zona (barato)
+            try:   # delta real de trades, solo para candidatos
+                add_flow(cand, await retry(fetch_trade_delta, ex, sym, raw[-1][0], raw[-1][0] + tf_ms))
+            except Exception:
+                pass
             key = (name, sym)
             cached = htf_cache.get(key)
             if cached and time.time() - cached[0] < 900:
                 tr = cached[1]
             else:
-                tr = htf_trend(await retry(ex.fetch_ohlcv, sym, cfg.htf, limit=120))
+                h = closed_only(await retry(ex.fetch_ohlcv, sym, cfg.htf, limit=120), htf_ms, now)
+                tr = htf_trend(h)
                 htf_cache[key] = (time.time(), tr)
             if (tr == 1 and cand.side == "long") or (tr == -1 and cand.side == "short"):
                 cand.features.add("trend_htf")
@@ -107,32 +122,39 @@ async def scan_symbol(name, ex, sym, funding, tf_ms, sem):
             return None
 
 
-def build_msg(c: Candidate):
+def build_msg(c: Candidate, frac, risk_usd, notional):
     long = c.side == "long"
     head = "🟢 <b>LONG</b>" if long else "🔴 <b>SHORT</b>"
-    grade = "A+" if c.score >= 9 else "A" if c.score >= 7.5 else "B"
+    grade = "A+" if c.score >= 10 else "A" if c.score >= 8.5 else "B"
     exs = " + ".join(NAMES.get(e, e) for e in c.exchanges)
     risk = abs(c.entry - c.sl) / c.entry * 100
     zone_lbl = "Zona de COMPRA" if long else "Zona de VENTA"
     feats = ", ".join(LABELS[f] for f in sorted(c.features) if f in LABELS) or "—"
     wr, k = tracker.recent_wr(30)
-    hist = f"\n📈 Win rate reciente del bot: {wr * 100:.0f}% ({k} señales)" if k >= 5 else ""
+    hist = f"\n📈 Win rate reciente (TP1): {wr * 100:.0f}% ({k} señales)" if k >= 5 else ""
     fund = f"\n💸 Funding: {c.funding * 100:+.4f}%" if c.funding else ""
+    if risk_usd > 0:
+        src = "Kelly/2" if tracker.n_resolved() >= 30 else "fijo, <30 señales de muestra"
+        size = (f"\n💰 Riesgo {frac * 100:.2f}% (${risk_usd:,.0f}) · Posición ≈ ${notional:,.0f} "
+                f"({notional / risk_mgr.capital:.1f}x) [{src}]")
+    else:
+        size = "\n⛔ Sin ventaja estadística reciente: tamaño 0 (solo seguimiento)"
     return (f"{head} · <b>{c.base}/USDT</b> · {exs}\n"
-            f"Score <b>{c.score}</b> ({grade}) · TF {cfg.timeframe}\n\n"
+            f"Score <b>{c.score}</b> ({grade}) · TF {cfg.timeframe} · {EMOJI.get(c.regime, '')} {c.regime}\n\n"
             f"{zone_lbl}: {fp(c.zone_btm)} – {fp(c.zone_top)}\n"
             f"➡️ Entrada: <code>{fp(c.entry)}</code>\n"
             f"🛑 SL: <code>{fp(c.sl)}</code> ({risk:.2f}%)\n"
             f"🎯 TP1: <code>{fp(c.tp1)}</code> ({cfg.rr1}R)\n"
             f"🎯 TP2: <code>{fp(c.tp2)}</code> ({cfg.rr2}R)\n\n"
             f"✅ Confluencias: {feats}\n"
-            f"📊 Vol rel: {c.rel_vol:.1f}x{fund}{hist}\n"
-            f"⚠️ Riesgo sugerido ≤1% de la cuenta. No es consejo financiero.")
+            f"📊 Vol rel: {c.rel_vol:.1f}x{fund}{hist}{size}\n"
+            f"⚠️ No es consejo financiero.")
 
 
 async def cycle(clients, sem):
     t0 = time.time()
     tf_ms = list(clients.values())[0].parse_timeframe(cfg.timeframe) * 1000
+    htf_ms = list(clients.values())[0].parse_timeframe(cfg.htf) * 1000
     await tracker.resolve(clients, tf_ms)
 
     cands = []
@@ -140,19 +162,18 @@ async def cycle(clients, sem):
         try:
             syms = await universe(ex)
             funding = await get_funding(ex)
-            res = await asyncio.gather(*[scan_symbol(name, ex, s, funding, tf_ms, sem) for s in syms])
+            res = await asyncio.gather(*[scan_symbol(name, ex, s, funding, tf_ms, htf_ms, sem) for s in syms])
             found = [r for r in res if r]
             print(f"[{name}] {len(syms)} pares escaneados · {len(found)} toques de zona")
             cands += found
         except Exception as e:
             print(f"[{name}] error de ciclo: {e}")
 
-    # --- Edge: confirmación cruzada entre exchanges ---
     groups = {}
     for c in cands:
         groups.setdefault((c.base, c.side), []).append(c)
     final = []
-    for (_, _), g in groups.items():
+    for g in groups.values():
         best = max(g, key=lambda x: len(x.features))
         if len(g) > 1:
             best.features.add("xex")
@@ -161,19 +182,37 @@ async def cycle(clients, sem):
         final.append(best)
 
     min_s = tracker.dynamic_min_score()
+    p, n = tracker.p_overall(), tracker.n_resolved()
+    frac = risk_mgr.risk_fraction(p, cfg.rr1, n)
     sent = 0
     for c in sorted(final, key=lambda x: -x.score):
-        if c.score < min_s:
+        if c.score < min_s + c.thr_adj:
             continue
         key = f"{c.base}:{c.side}"
         if tracker.already_sent(key):
             continue
-        await tg.send(build_msg(c))
+        risk_usd, notional = risk_mgr.size(c.entry, c.sl, frac)
+        ok, why = risk_mgr.check(c.base, c.side, risk_usd, tracker.d["open"])
+        if not ok:
+            print(f"Riesgo bloquea {c.base} {c.side}: {why}")
+            continue
+        await tg.send(build_msg(c, frac, risk_usd, notional))
         tracker.mark_sent(key)
-        tracker.add_signal(c, cfg.timeframe)
+        tracker.add_signal(c, cfg.timeframe, risk_usd, notional, group_of(c.base))
         sent += 1
     tracker.save()
-    print(f"Ciclo listo en {time.time() - t0:.0f}s · candidatos {len(final)} · enviadas {sent} · min_score {min_s}")
+    print(f"Ciclo {time.time() - t0:.0f}s · candidatos {len(final)} · enviadas {sent} · min_score {min_s}")
+
+
+def regime_report():
+    counts = {}
+    for r in regime_state.values():
+        counts[r.value] = counts.get(r.value, 0) + 1
+    if not counts:
+        return "🌡️ Aún no hay datos de régimen."
+    tot = sum(counts.values())
+    return "🌡️ <b>Regímenes (pares escaneados)</b>\n" + "\n".join(
+        f"• {EMOJI.get(k, '')} {k}: {v} ({v / tot * 100:.0f}%)" for k, v in sorted(counts.items(), key=lambda x: -x[1]))
 
 
 async def main():
@@ -183,15 +222,19 @@ async def main():
 
     async def on_cmd(cmd, chat):
         if cmd in ("/stats", "/status"):
-            await tg.send(tracker.summary(), chat)
-        elif cmd == "/export" and chat == str(cfg.tg_chat):
+            await tg.send(tracker.summary() + "\n\n" + risk_mgr.heat_summary(tracker.d["open"]), chat)
+        elif cmd == "/regime":
+            await tg.send(regime_report(), chat)
+        elif cmd == "/export":
             await tg.send_file(tracker.path, chat)
         elif cmd == "/start":
-            await tg.send("🤖 Bot activo. Comandos: /stats, /export", chat)
+            await tg.send("🤖 Bot activo. Comandos: /stats, /regime, /export", chat)
 
     asyncio.create_task(tg.poll_commands(on_cmd))
-    await tg.send(f"🤖 <b>Bot iniciado</b>\nExchanges: {', '.join(NAMES.get(e, e) for e in clients)} · TF {cfg.timeframe}\n"
-                  f"Score mínimo base: {cfg.min_score} · Auto-aprendizaje: {'ON' if cfg.adaptive else 'OFF'}")
+    await tg.send(f"🤖 <b>VOB Bot v2 iniciado</b>\nExchanges: {', '.join(NAMES.get(e, e) for e in clients)} · TF {cfg.timeframe}\n"
+                  f"Score mín base: {cfg.min_score} · Capital ref: ${cfg.capital:,.0f} · "
+                  f"Auto-aprendizaje: {'ON' if cfg.adaptive else 'OFF'}\n"
+                  f"Muestra resuelta: {tracker.n_resolved()} señales")
     last_stats = time.time()
     try:
         while True:
@@ -200,10 +243,10 @@ async def main():
             except Exception as e:
                 print("Error en ciclo:", e)
             if time.time() - last_stats > cfg.stats_hours * 3600:
-                await tg.send(tracker.summary())
+                await tg.send(tracker.summary() + "\n\n" + risk_mgr.heat_summary(tracker.d["open"]))
                 last_stats = time.time()
             now = time.time()
-            await asyncio.sleep(max(5, (now // tf_s + 1) * tf_s + 3 - now))  # esperar al cierre de vela
+            await asyncio.sleep(max(5, (now // tf_s + 1) * tf_s + 3 - now))
     finally:
         for ex in clients.values():
             await ex.close()
