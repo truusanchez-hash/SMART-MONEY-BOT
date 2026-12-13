@@ -58,6 +58,10 @@ class Config:
     max_signals_day = _i("MAX_SIGNALS_DAY", 8)        # tope diario de señales enviadas
     send_no_edge = _b("SEND_NO_EDGE", False)          # False: sin ventaja estadística => seguimiento silencioso
 
+    # ---- Régimen de volatilidad implícita (DVOL de Deribit; ver dvol_regimen.py) ----
+    dvol_filter = _b("DVOL_FILTER", True)             # activa el filtro (si Deribit falla, no bloquea nada)
+    dvol_thr_extremo = _f("DVOL_THR_EXTREMO", 1.0)    # +score exigido cuando DVOL está en percentil extremo
+
     funding_extreme = _f("FUNDING_EXTREME", 0.0002)
     adaptive = _b("ADAPTIVE", True)
     stats_hours = _f("STATS_HOURS", 6)

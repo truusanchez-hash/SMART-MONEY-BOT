@@ -22,7 +22,7 @@ class Tracker:
     def __init__(self):
         os.makedirs(cfg.data_dir, exist_ok=True)
         self.path = os.path.join(cfg.data_dir, "memory.json")
-        self.d = {"open": [], "closed": [], "sent": {}, "sent_log": [], "overall": [0, 0], "feat": {}, "regime": {}}
+        self.d = {"open": [], "closed": [], "sent": {}, "sent_log": [], "overall": [0, 0], "feat": {}, "regime": {}, "dvol": {}}
         if os.path.exists(self.path):
             try:
                 with open(self.path) as f:
@@ -110,11 +110,12 @@ class Tracker:
         for f in s["features"]:
             self.d["feat"].setdefault(f, [0, 0])[i] += 1
         self.d["regime"].setdefault(s.get("regime", "?"), [0, 0])[i] += 1
+        self.d.setdefault("dvol", {}).setdefault(s.get("dvol") or "n/d", [0, 0])[i] += 1
 
     def add_signal(self, c, tf, risk_usd, notional, group):
         self.d["open"].append({"ex": c.exchange, "sym": c.symbol, "base": c.base, "side": c.side, "tf": tf,
                                "ts": c.ts, "entry": c.entry, "sl": c.sl, "tp1": c.tp1, "tp2": c.tp2,
-                               "features": sorted(c.features), "score": c.score, "regime": c.regime,
+                               "features": sorted(c.features), "score": c.score, "regime": c.regime, "dvol": c.dvol,
                                "risk_usd": risk_usd, "notional": notional, "group": group})
         self.save()
 
@@ -184,6 +185,11 @@ class Tracker:
             for rg, (a, b) in sorted(self.d["regime"].items()):
                 if a + b:
                     lines.append(f"• {rg}: {a / (a + b) * 100:.0f}% · {a + b}")
+        dv = {k: v for k, v in self.d.get("dvol", {}).items() if sum(v)}
+        if dv:
+            lines.append("\n<b>Por régimen DVOL (WR · n):</b>")
+            for rg, (a, b) in sorted(dv.items()):
+                lines.append(f"• {rg}: {a / (a + b) * 100:.0f}% · {a + b}")
         wt = self.weights()
         rows = []
         for f, lab in LABELS.items():

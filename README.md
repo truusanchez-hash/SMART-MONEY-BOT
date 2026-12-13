@@ -9,6 +9,7 @@ Escanea perpetuos USDT de BingX y MEXC, detecta toque de Order Block (rotura de 
 4. **Multi-exchange**: misma moneda/lado en ambos exchanges → confluencia `xex`.
 5. **Aprendizaje bayesiano**: cada confluencia tiene un posterior Beta (wins/losses a TP1 vs SL). Peso = base × (1 + 4·lift·shrink), acotado 0.3x–1.6x. El score mínimo sube/baja con el win rate reciente.
 6. **Riesgo**: <30 señales resueltas → riesgo fijo (0.5%); después half-Kelly con techo 1%. Límites de heat total, por grupo correlacionado, sin posiciones contrarias en el mismo grupo y apalancamiento máximo.
+7. **Volatilidad implícita (DVOL de Deribit, API pública)**: percentil del DVOL (365 días) de BTC/ETH → régimen `COMPRIMIDA / NORMAL / ALTA / EXTREMA`. BTC y ETH usan el suyo; el resto de monedas, el de BTC como contexto de mercado. Solo endurece, nunca relaja: **recorta el riesgo por señal** (×0.7 en ALTA, ×0.5 en EXTREMA), **ensancha el buffer del SL** (×1.3 / ×1.6) y **sube +1.0 el score exigido en EXTREMA**. El tracker guarda el régimen de cada señal y `/stats` muestra el WR por régimen DVOL. Si Deribit falla, el bot sigue sin ajustes (`DVOL_FILTER=false` lo desactiva).
 
 ## Filtros de calidad (solo se envía lo que pasa TODO)
 - **Vela de rechazo estricta**: cierre en el 60% favorable del rango + mecha ≥25% o vela a favor.
@@ -24,7 +25,7 @@ Escanea perpetuos USDT de BingX y MEXC, detecta toque de Order Block (rotura de 
 - Cada ciclo imprime `Descartes: ...` en logs para ver qué filtro corta más y afinarlo.
 
 ## Comandos Telegram
-`/stats` · `/regime` · `/export` · `/start` (solo responde al `TELEGRAM_CHAT_ID`).
+`/stats` · `/regime` · `/vol` · `/export` · `/start` (solo responde al `TELEGRAM_CHAT_ID`).
 
 ## Despliegue
 1. Telegram: @BotFather → `/newbot` → token. Escribe `/start` al bot y saca tu chat id en `https://api.telegram.org/bot<TOKEN>/getUpdates`.

@@ -35,10 +35,12 @@ class Candidate:
     regime: str = "ranging"
     thr_adj: float = 0.0
     htf: int = 0          # +1 / -1 / 0 tendencia 4H
+    dvol: str = ""        # régimen DVOL al detectar (COMPRIMIDA/NORMAL/ALTA/EXTREMA, "" si no disponible)
 
 
-def analyze(exchange, symbol, base, candles, tick, funding, regime=Regime.RANGING):
-    """Analiza velas CERRADAS. Devuelve Candidate o None."""
+def analyze(exchange, symbol, base, candles, tick, funding, regime=Regime.RANGING, sl_extra=1.0):
+    """Analiza velas CERRADAS. Devuelve Candidate o None.
+    sl_extra: multiplicador extra del buffer del SL (>=1) según régimen DVOL."""
     if len(candles) < max(120, cfg.pd_len + 20):
         return None
     a = np.array(candles, dtype=float)
@@ -95,7 +97,7 @@ def analyze(exchange, symbol, base, candles, tick, funding, regime=Regime.RANGIN
                 continue
 
             entry = c[-1]
-            buf = cfg.sl_buf * at * params["sl_mult"]
+            buf = cfg.sl_buf * at * params["sl_mult"] * sl_extra
             if is_long:
                 sl = min(z.btm, l[-1]) - buf
                 risk = entry - sl
